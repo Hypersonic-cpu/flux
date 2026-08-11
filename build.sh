@@ -2,8 +2,10 @@
 set -x
 set -e
 
-## Change export PATH if cuda is not at default path
-export PATH=/usr/local/cuda/bin:$PATH
+## Use the CUDA toolkit used by the PyTorch/NVSHMEM environment unless the caller overrides it.
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-12.8}
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 CMAKE=${CMAKE:-cmake}
 
 ARCH=""
@@ -166,7 +168,20 @@ function build_flux_cuda() {
             -DCMAKE_EXPORT_COMPILE_COMMANDS=1
             -DBUILD_TEST=${BUILD_TEST}
             -DCMAKE_INSTALL_PREFIX=${LIBFLUX_PREFIX}
+            -DCUDAToolkit_ROOT=${CUDA_HOME}
+            -DCUDA_TOOLKIT_ROOT_DIR=${CUDA_HOME}
+            -DCMAKE_CUDA_COMPILER=${CUDA_HOME}/bin/nvcc
+            -DCUDA_NVCC_EXECUTABLE=${CUDA_HOME}/bin/nvcc
         )
+        # CMAKE_ARGS=(
+        #     -DENABLE_NVSHMEM=${ENABLE_NVSHMEM}
+        #     -DNVSHMEM_HOME=${NVSHMEM_HOME}
+        #     -DCUDAARCHS=${ARCH}
+        #     -DGPU_SM_CORES=${SM_CORES}
+        #     -DCMAKE_EXPORT_COMPILE_COMMANDS=1
+        #     -DBUILD_TEST=${BUILD_TEST}
+        #     -DCMAKE_INSTALL_PREFIX=${LIBFLUX_PREFIX}
+        # )
         if [ $WITH_PROTOBUF == "ON" ]; then
             CMAKE_ARGS+=(
                 -DWITH_PROTOBUF=ON
@@ -195,8 +210,13 @@ function build_flux_cuda() {
 function merge_compile_commands() {
     cd $SCRIPT_DIR
     if command -v ninja >/dev/null 2>&1; then
+        ths_op_build_ninja=$(find ./build/temp.* -maxdepth 1 -name build.ninja -print -quit 2>/dev/null || true)
+        if [[ -z "$ths_op_build_ninja" || ! -f ./build/compile_commands.json ]]; then
+            echo "Skipping THS compile_commands merge: no pip-generated Ninja build found"
+            return 0
+        fi
         # generate compile_commands.json
-        ninja -f $(ls ./build/temp.*/build.ninja) -t compdb >build/compile_commands_ths_op.json
+        ninja -f "$ths_op_build_ninja" -t compdb >build/compile_commands_ths_op.json
         cat >build/merge_compile_commands.py <<EOF
 import json
 with open("build/compile_commands.json") as f:
@@ -224,7 +244,9 @@ function build_flux_py {
     fi
     popd
     ##### build flux torch bindings #####
-    MAX_JOBS=${JOBS} python3 setup.py develop --user
+    # MAX_JOBS=${JOBS} python3 setup.py develop --user
+    # MAX_JOBS=${JOBS} python3 setup.py develop
+    MAX_JOBS=${JOBS} python3 -m pip install -e . --no-build-isolation --no-deps
     if [ $BDIST_WHEEL == "ON" ]; then
         MAX_JOBS=${JOBS} python3 setup.py bdist_wheel
     fi

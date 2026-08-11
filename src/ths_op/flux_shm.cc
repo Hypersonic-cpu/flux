@@ -139,7 +139,14 @@ nvshmem_create_tensor_list(
     } else {
       void *rptr = nvshmem_ptr(ptr, rank_global);
       FLUX_CHECK(rptr != nullptr) << "rank " << rank;
-      tensors.emplace_back(at::from_blob(rptr, shape, option_gpu));
+      // Keep peer-mapped pointers associated with the current CUDA device.
+      auto peer_option = at::TensorOptions().dtype(dtype).device(at::kCUDA);
+      tensors.emplace_back(at::from_blob(
+          rptr,
+          shape,
+          [](void *) {},
+          peer_option,
+          c10::Device(at::kCUDA, current_device)));
     }
   }
 
@@ -393,15 +400,38 @@ init_flux_shm(Group *group) {
   //       flux_shm_barrier\n", group->get_size());
   //   return;
   // }
-  nvshmemx_uniqueid_t id;
+  nvshmemx_uniqueid_t id = NVSHMEMX_UNIQUEID_INITIALIZER;
   if (rank == 0) {
-    nvshmemx_get_uniqueid(&id);
+    FLUX_CHECK_EQ(nvshmemx_get_uniqueid(&id), 0) << "nvshmemx_get_uniqueid failed";
   }
   group->broadcast_cpu(&id, sizeof(id), 0);
 
-  nvshmemx_init_attr_t init_attr;
-  nvshmemx_set_attr_uniqueid_args(rank, nranks, &id, &init_attr);
-  nvshmemx_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &init_attr);
+  nvshmemx_init_attr_t init_attr = NVSHMEMX_INIT_ATTR_INITIALIZER;
+  FLUX_CHECK_EQ(nvshmemx_set_attr_uniqueid_args(rank, nranks, &id, &init_attr), 0)
+      << "nvshmemx_set_attr_uniqueid_args failed";
+
+  int cuda_dev = -1;
+  CUDA_CHECK(cudaGetDevice(&cuda_dev));
+
+  int init_rc = nvshmemx_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &init_attr);
+  FLUX_CHECK_EQ(init_rc, 0) << "nvshmemx_init_attr failed";
+
+  int initial_status = nvshmemx_init_status();
+  if (initial_status == NVSHMEM_STATUS_IS_BOOTSTRAPPED) {
+    nvshmem_barrier_all();
+  }
+  int final_status = nvshmemx_init_status();
+  fprintf(
+      stderr,
+      "[FLUX NVSHMEM] rank=%d cuda_dev=%d init_rc=%d status=%d->%d\n",
+      rank,
+      cuda_dev,
+      init_rc,
+      initial_status,
+      final_status);
+  FLUX_CHECK_GE(final_status, NVSHMEM_STATUS_IS_INITIALIZED)
+      << "nvshmem device initialization incomplete";
+
   int mype = nvshmem_my_pe();
   FLUX_CHECK_EQ(rank, mype) << "NVShmem init: rank does not match PE!";
 #endif
