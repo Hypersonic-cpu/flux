@@ -17,6 +17,7 @@
 
 import argparse
 import os
+import time
 from functools import partial
 from typing import Any, List, Optional
 
@@ -39,6 +40,42 @@ TP_GROUP = DIST_ENV.get_world()
 EP_GROUP = None
 torch.cuda.set_device(DIST_ENV.LOCAL_RANK)
 print = partial(print, flush=True)
+
+
+def profile_roi_enabled():
+    return os.environ.get("FLUX_PROFILE_ROI") == "1"
+
+
+def run_profile_roi(fn, warmup_iters: int, iters: int):
+    """Run allocation-free measured iterations inside the NSYS_ROI NVTX range."""
+    ready_file = os.environ.get("FLUX_PROFILE_READY_FILE")
+    go_file = os.environ.get("FLUX_PROFILE_GO_FILE")
+    if not ready_file or not go_file:
+        raise RuntimeError("FLUX_PROFILE_ROI requires READY_FILE and GO_FILE")
+
+    for _ in range(warmup_iters):
+        fn()
+    torch.cuda.synchronize()
+    torch.distributed.barrier()
+    if torch.distributed.get_rank() == 0:
+        with open(ready_file, "w", encoding="utf-8") as handle:
+            handle.write("ready\n")
+
+    deadline = time.monotonic() + float(os.environ.get("FLUX_PROFILE_ROI_TIMEOUT", "300"))
+    while not os.path.exists(go_file):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for ROI release: {go_file}")
+        time.sleep(0.01)
+
+    torch.distributed.barrier()
+    torch.cuda.nvtx.range_push("NSYS_ROI")
+    try:
+        for _ in range(iters):
+            fn()
+    finally:
+        torch.cuda.nvtx.range_pop()
+    raise RuntimeError("NSYS_ROI iterations completed before the collector stopped the workload")
+
 
 
 def init_ep_group(ep_size: int):
@@ -253,13 +290,46 @@ def perf_flux(
                 }
             )
 
-    total_iters = warmup_iters + iters
-    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
-    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
     ctx.clear_outputs()
     torch.cuda.synchronize()
     torch.distributed.barrier()
     gathered_input = torch.empty_like(ctx.inputs) if gather_input else None
+
+    def flux_roi_step():
+        ctx.clear_outputs()
+        op.clear_buffers()
+        if ctx.weight_groups == 1:
+            return op.forward(
+                inputs_shard=ctx.inputs_shard,
+                weights=ctx.weights[0],
+                splits_gpu=ctx.splits_gpu,
+                scatter_index=ctx.scatter_index,
+                output_scale=take_first_or_none(ctx.output_scale),
+                outputs_buf=take_first_or_none(ctx.outputs),
+                fast_accum=ctx.fast_accum,
+                sm_margin=args.sm_margin,
+                allgather_output=gathered_input,
+                **extra_args,
+            )
+        return op.forward_multiple_weights(
+            inputs_shard=ctx.inputs_shard,
+            weights=ctx.weights,
+            splits_gpu=ctx.splits_gpu,
+            scatter_index=ctx.scatter_index,
+            output_scale=ctx.output_scale,
+            outputs_buf=ctx.outputs,
+            fast_accum=ctx.fast_accum,
+            sm_margin=args.sm_margin,
+            allgather_output=gathered_input,
+            **extra_args,
+        )
+
+    if profile_roi_enabled():
+        run_profile_roi(flux_roi_step, warmup_iters, iters)
+
+    total_iters = warmup_iters + iters
+    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
+    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
     for i in range(total_iters):
         ctx.clear_outputs()
         op.clear_buffers()

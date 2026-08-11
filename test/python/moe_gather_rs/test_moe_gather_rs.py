@@ -42,6 +42,42 @@ except Exception as e:
     pass
 
 
+def profile_roi_enabled():
+    return os.environ.get("FLUX_PROFILE_ROI") == "1"
+
+
+def run_profile_roi(fn, warmup_iters: int, iters: int):
+    """Run allocation-free measured iterations inside the NSYS_ROI NVTX range."""
+    ready_file = os.environ.get("FLUX_PROFILE_READY_FILE")
+    go_file = os.environ.get("FLUX_PROFILE_GO_FILE")
+    if not ready_file or not go_file:
+        raise RuntimeError("FLUX_PROFILE_ROI requires READY_FILE and GO_FILE")
+
+    for _ in range(warmup_iters):
+        fn()
+    torch.cuda.synchronize()
+    torch.distributed.barrier()
+    if torch.distributed.get_rank() == 0:
+        with open(ready_file, "w", encoding="utf-8") as handle:
+            handle.write("ready\n")
+
+    deadline = time.monotonic() + float(os.environ.get("FLUX_PROFILE_ROI_TIMEOUT", "300"))
+    while not os.path.exists(go_file):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for ROI release: {go_file}")
+        time.sleep(0.01)
+
+    torch.distributed.barrier()
+    torch.cuda.nvtx.range_push("NSYS_ROI")
+    try:
+        for _ in range(iters):
+            fn()
+    finally:
+        torch.cuda.nvtx.range_pop()
+    raise RuntimeError("NSYS_ROI iterations completed before the collector stopped the workload")
+
+
+
 class PerfResult:
     def __init__(self, name: str, output: torch.Tensor, gemm_time_ms: float) -> None:
         self.name = name
@@ -54,6 +90,8 @@ class PerfResult:
 
 
 def perf_gemm(iters: int, warmup_iters: int, name: str, fn: callable):
+    if profile_roi_enabled() and name.startswith("flux"):
+        run_profile_roi(fn, warmup_iters, iters)
     for _ in range(warmup_iters):
         output = fn()
     torch.cuda.synchronize()

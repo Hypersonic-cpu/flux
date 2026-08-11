@@ -91,8 +91,8 @@ def perf_1d_ring(
     print(f"run perf_1d_ring with args: M={M}, N={N}, K={K}, iters={iters}, warmup={warmup_iters}")
 
     # p2p send/recv from (src_node, local_rank) to (dst_node, local_rank)
-    inter_node_send: bool = RANK % LOCAL_WORLD_SIZE == 0
-    inter_node_recv: bool = (RANK + 1) % LOCAL_WORLD_SIZE == 0
+    inter_node_send: bool = NNODES > 1 and RANK % LOCAL_WORLD_SIZE == 0
+    inter_node_recv: bool = NNODES > 1 and (RANK + 1) % LOCAL_WORLD_SIZE == 0
     local_rank = LOCAL_RANK
     next_rank = (RANK + 1) % WORLD_SIZE
     prev_rank = (RANK - 1 + WORLD_SIZE) % WORLD_SIZE

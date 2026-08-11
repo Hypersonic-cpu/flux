@@ -46,6 +46,42 @@ except Exception as e:
 print = partial(print, flush=True)
 
 
+def profile_roi_enabled():
+    return os.environ.get("FLUX_PROFILE_ROI") == "1"
+
+
+def run_profile_roi(fn, warmup_iters: int, iters: int):
+    """Run allocation-free measured iterations inside the NSYS_ROI NVTX range."""
+    ready_file = os.environ.get("FLUX_PROFILE_READY_FILE")
+    go_file = os.environ.get("FLUX_PROFILE_GO_FILE")
+    if not ready_file or not go_file:
+        raise RuntimeError("FLUX_PROFILE_ROI requires READY_FILE and GO_FILE")
+
+    for _ in range(warmup_iters):
+        fn()
+    torch.cuda.synchronize()
+    torch.distributed.barrier()
+    if torch.distributed.get_rank() == 0:
+        with open(ready_file, "w", encoding="utf-8") as handle:
+            handle.write("ready\n")
+
+    deadline = time.monotonic() + float(os.environ.get("FLUX_PROFILE_ROI_TIMEOUT", "300"))
+    while not os.path.exists(go_file):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for ROI release: {go_file}")
+        time.sleep(0.01)
+
+    torch.distributed.barrier()
+    torch.cuda.nvtx.range_push("NSYS_ROI")
+    try:
+        for _ in range(iters):
+            fn()
+    finally:
+        torch.cuda.nvtx.range_pop()
+    raise RuntimeError("NSYS_ROI iterations completed before the collector stopped the workload")
+
+
+
 class PerfResult:
     def __init__(
         self,
@@ -423,6 +459,27 @@ def perf_flux(
         use_pdl=use_pdl,
     )
 
+    if profile_roi_enabled():
+        ag_option.use_cuda_core_local = use_cuda_core_local
+        ag_option.use_cuda_core_ag = use_cuda_core_ag
+
+        def flux_roi_step():
+            return all_gather_gemm_kernel.forward(
+                input,
+                w,
+                bias=bias,
+                output=ag_gemm_output,
+                input_scale=input_scale,
+                weight_scale=weight_scale,
+                output_scale=None,
+                fast_accum=fast_acc,
+                gathered_input=full_input if gather_input else None,
+                transpose_weight=transpose_weight,
+                all_gather_option=ag_option,
+            )
+
+        run_profile_roi(flux_roi_step, warmup, iters)
+
     warmup_iters = warmup
     total_iters = warmup_iters + iters if not verify else 1
     start_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
@@ -681,17 +738,18 @@ if __name__ == "__main__":
     with flux.util.group_profile(
         name="ag_gemm_" + os.environ["TORCHELASTIC_RUN_ID"], do_prof=args.profile, group=TP_GROUP
     ):
-        perf_res_torch = perf_torch(
-            input,
-            weight,
-            bias,
-            input_scale,
-            weight_scale,
-            is_fp8,
-            is_s8_dequant,
-            args.warmup,
-            args.iters,
-        )
+        if not profile_roi_enabled():
+            perf_res_torch = perf_torch(
+                input,
+                weight,
+                bias,
+                input_scale,
+                weight_scale,
+                is_fp8,
+                is_s8_dequant,
+                args.warmup,
+                args.iters,
+            )
         perf_res_flux = perf_flux(
             input,
             weight,

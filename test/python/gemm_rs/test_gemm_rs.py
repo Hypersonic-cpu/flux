@@ -36,6 +36,42 @@ except Exception as e:
     pass
 
 
+def profile_roi_enabled():
+    return os.environ.get("FLUX_PROFILE_ROI") == "1"
+
+
+def run_profile_roi(fn, warmup_iters: int, iters: int):
+    """Run allocation-free measured iterations inside the NSYS_ROI NVTX range."""
+    ready_file = os.environ.get("FLUX_PROFILE_READY_FILE")
+    go_file = os.environ.get("FLUX_PROFILE_GO_FILE")
+    if not ready_file or not go_file:
+        raise RuntimeError("FLUX_PROFILE_ROI requires READY_FILE and GO_FILE")
+
+    for _ in range(warmup_iters):
+        fn()
+    torch.cuda.synchronize()
+    torch.distributed.barrier()
+    if torch.distributed.get_rank() == 0:
+        with open(ready_file, "w", encoding="utf-8") as handle:
+            handle.write("ready\n")
+
+    deadline = time.monotonic() + float(os.environ.get("FLUX_PROFILE_ROI_TIMEOUT", "300"))
+    while not os.path.exists(go_file):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for ROI release: {go_file}")
+        time.sleep(0.01)
+
+    torch.distributed.barrier()
+    torch.cuda.nvtx.range_push("NSYS_ROI")
+    try:
+        for _ in range(iters):
+            fn()
+    finally:
+        torch.cuda.nvtx.range_pop()
+    raise RuntimeError("NSYS_ROI iterations completed before the collector stopped the workload")
+
+
+
 class PerfResult:
     def __init__(
         self, name: str, output: torch.Tensor, gemm_time_ms: float, comm_time_ms: float
@@ -205,12 +241,29 @@ def perf_flux(
 
     warmup_iters = warmup
     total_iters = warmup_iters + iters
-    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
-    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
     with flux.util.with_torch_deterministic(False):
         gemm_only_output_buf = torch.empty(
             [M, N], dtype=output_dtype, device=input.device, requires_grad=False
         )
+
+    if profile_roi_enabled():
+
+        def flux_roi_step():
+            return gemm_rs_op.forward(
+                input,
+                w,
+                bias=bias,
+                input_scale=input_scale,
+                weight_scale=weight_scale,
+                output_scale=None,
+                fast_accum=False,
+                reduce_scatter_option=reduce_scatter_option,
+            )
+
+        run_profile_roi(flux_roi_step, warmup_iters, iters)
+
+    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
+    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(total_iters)]
 
     torch.distributed.barrier()
     for i in range(total_iters):
